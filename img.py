@@ -289,7 +289,7 @@ from PIL import Image
 # 1. USER INPUT
 # ==========================================
 
-keyword = input("Enter Pinterest search keyword: ").strip()
+keyword = input("Enter search keyword: ").strip()
 
 if not keyword:
     print("Keyword cannot be empty.")
@@ -332,7 +332,7 @@ folder = os.path.join(
 os.makedirs(folder, exist_ok=True)
 
 print("\n================================")
-print("PINTEREST IMAGE COLLECTOR")
+print("PANDA IMAGE SCRAPPER")
 print("================================")
 print("Keyword:", keyword)
 print("Target images:", image_count)
@@ -724,7 +724,7 @@ try:
             + quote(keyword)
         )
 
-        print("\nOpening Pinterest...")
+        print("\nOpening search...")
 
         page.goto(
             search_url,
@@ -734,8 +734,8 @@ try:
 
         page.wait_for_timeout(5000)
 
-        print("\nPinterest browser opened.")
-        print("Log in normally if Pinterest requires it.")
+        print("\nBrowser opened.")
+        print("Sign in normally if the site asks you to.")
         print("Wait until your search results are visible.")
 
         input(
@@ -745,10 +745,10 @@ try:
         if not is_logged_in(context):
 
             print(
-                "\nWARNING: You are not logged in to Pinterest."
-                "\nPinterest only shows guests about 40-50 pins,"
-                " then stops loading more."
-                "\nLog in in the browser window (you only need to"
+                "\nWARNING: Your account is not connected."
+                "\nGuests only get about 40-50 images,"
+                " then results stop loading."
+                "\nSign in in the browser window (you only need to"
                 " do this once - the login is saved)."
             )
 
@@ -815,10 +815,10 @@ try:
                 # Pinterest stopped loading pins - usually a login /
                 # sign-up popup. Let the user fix it instead of quitting.
                 print(
-                    f"\nPinterest stopped loading new pins "
+                    f"\nResults stopped loading new images "
                     f"({downloaded_count - start_count}/{image_count} saved)."
-                    "\nCheck the browser: if there is a login or sign-up"
-                    " popup, log in there."
+                    "\nCheck the browser: if there is a sign-in or sign-up"
+                    " popup, sign in there."
                 )
 
                 answer = input(
@@ -865,7 +865,7 @@ try:
 
             print(
                 "\nSome images could not be collected. "
-                "Pinterest may have limited the available "
+                "The site may have limited the available "
                 "results or image resolutions."
             )
 
