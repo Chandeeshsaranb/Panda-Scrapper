@@ -357,7 +357,72 @@ session.headers.update({
 })
 
 downloaded_hashes = set()
+seen_image_ids = set()
 downloaded_count = 0
+
+# File that remembers which Pinterest images were already handled,
+# so re-running the script for the same keyword skips them
+history_file = os.path.join(folder, ".downloaded_ids.txt")
+
+
+def get_image_id(image_url):
+    """
+    Pinterest serves the same image at several sizes, e.g.
+    /236x/ab/cd/ef/<id>.jpg, /736x/ab/cd/ef/<id>.jpg, /originals/ab/cd/ef/<id>.jpg
+    The final filename (without extension) is identical across sizes.
+    """
+    name = os.path.basename(urlparse(image_url).path)
+    return os.path.splitext(name)[0].lower()
+
+
+def load_history():
+    """Load previously downloaded IDs, file hashes and the last image number."""
+
+    global downloaded_count
+
+    if os.path.exists(history_file):
+        with open(history_file, "r", encoding="utf-8") as file:
+            for line in file:
+                image_id = line.strip()
+                if image_id:
+                    seen_image_ids.add(image_id)
+
+    highest_number = 0
+
+    for name in os.listdir(folder):
+
+        path = os.path.join(folder, name)
+
+        if not os.path.isfile(path) or name.startswith("."):
+            continue
+
+        with open(path, "rb") as file:
+            downloaded_hashes.add(
+                hashlib.sha256(file.read()).hexdigest()
+            )
+
+        match = re.match(r"image_(\d+)\.", name)
+        if match:
+            highest_number = max(highest_number, int(match.group(1)))
+
+    # Continue numbering instead of overwriting old files
+    downloaded_count = highest_number
+
+
+def remember_image_id(image_id):
+    seen_image_ids.add(image_id)
+    with open(history_file, "a", encoding="utf-8") as file:
+        file.write(image_id + "\n")
+
+
+load_history()
+start_count = downloaded_count
+
+if seen_image_ids or downloaded_hashes:
+    print(
+        f"Found {len(downloaded_hashes)} existing images in folder "
+        f"- they will be skipped."
+    )
 
 
 # ==========================================
@@ -395,17 +460,7 @@ def download_image(image_url):
 
         width, height = image.size
 
-        # Skip small thumbnails
-        if width < MIN_WIDTH or height < MIN_HEIGHT:
-
-            print(
-                f"Skipped low resolution: "
-                f"{width}x{height}"
-            )
-
-            return False
-
-        # Avoid duplicate image files
+        # Avoid duplicate image files (checked on the original download)
         image_hash = hashlib.sha256(
             image_bytes
         ).hexdigest()
@@ -424,6 +479,47 @@ def download_image(image_url):
         ]:
             return False
 
+        # Upscale small images to at least MIN_WIDTH x MIN_HEIGHT
+        upscaled_note = ""
+
+        if width < MIN_WIDTH or height < MIN_HEIGHT:
+
+            scale = max(
+                MIN_WIDTH / width,
+                MIN_HEIGHT / height
+            )
+
+            new_size = (
+                round(width * scale),
+                round(height * scale)
+            )
+
+            resized = image.resize(
+                new_size,
+                Image.LANCZOS
+            )
+
+            # PNG if the image has transparency, otherwise
+            # high-quality JPG (GIF/AVIF can't be re-saved reliably)
+            buffer = BytesIO()
+
+            if resized.mode in ("RGBA", "LA", "P"):
+                resized.save(buffer, format="PNG")
+                extension = "png"
+            else:
+                resized.convert("RGB").save(
+                    buffer, format="JPEG", quality=95
+                )
+                extension = "jpg"
+
+            image_bytes = buffer.getvalue()
+
+            upscaled_note = (
+                f" upscaled from {width}x{height}"
+            )
+
+            width, height = new_size
+
         downloaded_count += 1
 
         filename = (
@@ -441,12 +537,18 @@ def download_image(image_url):
         downloaded_hashes.add(image_hash)
 
         print(
-            f"[{downloaded_count}/{image_count}] "
+            f"[{downloaded_count - start_count}/{image_count}] "
             f"Saved: {filename} "
-            f"({width}x{height})"
+            f"({width}x{height}{upscaled_note})"
         )
 
         return True
+
+    except requests.HTTPError:
+
+        # e.g. /originals/ not available for this pin - the
+        # next size will be tried, no need to print anything
+        return False
 
     except requests.RequestException as error:
 
@@ -469,9 +571,12 @@ def get_image_candidates(page):
         }))
     """)
 
-    candidates = []
+    # image_id -> list of (score, url) for every size of that image
+    groups = {}
 
     for item in image_data:
+
+        candidates = []
 
         srcset = item.get("srcset", "")
 
@@ -523,53 +628,96 @@ def get_image_candidates(page):
                 (0, current_src)
             )
 
-    # Largest declared variants first
-    candidates.sort(
-        key=lambda item: item[0],
-        reverse=True
-    )
+        for score, image_url in candidates:
 
-    # Remove duplicate URLs
-    unique_candidates = []
-    seen = set()
+            if urlparse(image_url).hostname != "i.pinimg.com":
+                continue
 
-    for score, image_url in candidates:
+            image_id = get_image_id(image_url)
 
-        if image_url in seen:
-            continue
+            if not image_id:
+                continue
 
-        seen.add(image_url)
+            groups.setdefault(image_id, []).append(
+                (score, image_url)
+            )
 
-        parsed = urlparse(image_url)
+    # One entry per unique image: (image_id, [urls, largest first])
+    result = []
 
-        if parsed.hostname != "i.pinimg.com":
-            continue
+    for image_id, variants in groups.items():
 
-        unique_candidates.append(image_url)
+        variants.sort(key=lambda v: v[0], reverse=True)
 
-    return unique_candidates
+        urls = []
+
+        # Pinterest usually also has the full-size file under /originals/,
+        # even when the page only lists smaller sizes. Try it first.
+        sample = urlparse(variants[0][1])
+        parts = sample.path.lstrip("/").split("/")
+        if len(parts) > 1 and parts[0] != "originals":
+            parts[0] = "originals"
+            urls.append(
+                f"{sample.scheme}://{sample.hostname}/" + "/".join(parts)
+            )
+
+        for _, image_url in variants:
+            if image_url not in urls:
+                urls.append(image_url)
+
+        result.append((image_id, urls))
+
+    return result
 
 
 # ==========================================
 # 6. OPEN PINTEREST
 # ==========================================
 
+# Browser profile folder - keeps your Pinterest login between runs
+# so you only have to log in once (contains cookies: keep it private)
+PROFILE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "browser_profile"
+)
+
+
+def sync_cookies(context):
+    """Use the browser's session cookies for image requests."""
+    for cookie in context.cookies():
+        session.cookies.set(
+            cookie["name"],
+            cookie["value"],
+            domain=cookie.get("domain")
+        )
+
+
+def is_logged_in(context):
+    # Pinterest sets _auth=1 for logged-in users
+    return any(
+        c["name"] == "_auth" and c["value"] == "1"
+        for c in context.cookies("https://www.pinterest.com")
+    )
+
+
 try:
 
     with sync_playwright() as p:
 
-        browser = p.chromium.launch(
-            headless=False
-        )
-
-        context = browser.new_context(
+        context = p.chromium.launch_persistent_context(
+            PROFILE_DIR,
+            headless=False,
             viewport={
                 "width": 1400,
                 "height": 1000
             }
         )
 
-        page = context.new_page()
+        page = (
+            context.pages[0]
+            if context.pages
+            else context.new_page()
+        )
 
         search_url = (
             "https://www.pinterest.com/search/pins/?q="
@@ -594,14 +742,22 @@ try:
             "\nPress ENTER here when results are visible: "
         )
 
-        # Use browser session cookies for image requests
-        for cookie in context.cookies():
+        if not is_logged_in(context):
 
-            session.cookies.set(
-                cookie["name"],
-                cookie["value"],
-                domain=cookie.get("domain")
+            print(
+                "\nWARNING: You are not logged in to Pinterest."
+                "\nPinterest only shows guests about 40-50 pins,"
+                " then stops loading more."
+                "\nLog in in the browser window (you only need to"
+                " do this once - the login is saved)."
             )
+
+            input(
+                "\nPress ENTER after logging in "
+                "(or ENTER to continue as guest): "
+            )
+
+        sync_cookies(context)
 
         print("\nStarting collection...\n")
 
@@ -610,28 +766,43 @@ try:
         # ==================================
 
         no_new_images = 0
+        scroll_number = 0
 
-        for scroll_number in range(150):
+        # Keep going until the target is reached or Pinterest
+        # has clearly run out of results (see stall check below)
+        while downloaded_count - start_count < image_count:
 
-            if downloaded_count >= image_count:
-                break
+            scroll_number += 1
 
             print(
                 f"\nScanning results page "
-                f"{scroll_number + 1}..."
+                f"{scroll_number}..."
             )
 
             candidates = get_image_candidates(page)
 
             new_images = 0
 
-            for image_url in candidates:
+            for image_id, urls in candidates:
 
-                if downloaded_count >= image_count:
+                if downloaded_count - start_count >= image_count:
                     break
 
-                if download_image(image_url):
-                    new_images += 1
+                # Already saved (this run or a previous run)
+                if image_id in seen_image_ids:
+                    continue
+
+                # Try the largest size first, stop at the first success
+                for image_url in urls:
+                    if download_image(image_url):
+                        new_images += 1
+                        break
+
+                # Remember it either way so it is never retried
+                remember_image_id(image_id)
+
+            if downloaded_count - start_count >= image_count:
+                break
 
             if new_images == 0:
                 no_new_images += 1
@@ -639,21 +810,42 @@ try:
             else:
                 no_new_images = 0
 
-            if no_new_images >= 8:
+            if no_new_images >= 10:
 
+                # Pinterest stopped loading pins - usually a login /
+                # sign-up popup. Let the user fix it instead of quitting.
                 print(
-                    "\nNo additional accessible "
-                    "high-resolution images found."
+                    f"\nPinterest stopped loading new pins "
+                    f"({downloaded_count - start_count}/{image_count} saved)."
+                    "\nCheck the browser: if there is a login or sign-up"
+                    " popup, log in there."
                 )
 
-                break
+                answer = input(
+                    "Press ENTER to continue, or type q to stop: "
+                ).strip().lower()
 
-            # Scroll to load more results
-            page.evaluate(
-                "window.scrollBy(0, 1200)"
-            )
+                if answer == "q":
+                    break
 
-            page.wait_for_timeout(2500)
+                sync_cookies(context)
+                no_new_images = 0
+
+            # Keep the mouse over the results so wheel scrolling
+            # reaches the pin grid
+            page.mouse.move(700, 500)
+
+            # Scroll to load more results. When stuck, jump to the
+            # bottom and wait longer so Pinterest loads the next batch.
+            if no_new_images >= 3:
+                page.mouse.wheel(0, 4000)
+                page.evaluate(
+                    "window.scrollTo(0, document.body.scrollHeight)"
+                )
+                page.wait_for_timeout(4000)
+            else:
+                page.mouse.wheel(0, 1200)
+                page.wait_for_timeout(2500)
 
         # ==================================
         # 8. FINAL SUMMARY
@@ -665,11 +857,11 @@ try:
 
         print("Keyword:", keyword)
         print("Requested:", image_count)
-        print("Downloaded:", downloaded_count)
+        print("Downloaded:", downloaded_count - start_count)
 
         print("Folder:", folder)
 
-        if downloaded_count < image_count:
+        if downloaded_count - start_count < image_count:
 
             print(
                 "\nSome images could not be collected. "
@@ -677,7 +869,7 @@ try:
                 "results or image resolutions."
             )
 
-        browser.close()
+        context.close()
 
 
 except KeyboardInterrupt:
