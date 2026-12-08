@@ -22,8 +22,9 @@ from playwright.sync_api import sync_playwright
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = os.path.join(BASE_DIR, "Pinterest_Images")
-PROFILE_DIR = os.path.join(BASE_DIR, "browser_profile")
+DATA_DIR = os.environ.get("PANDA_DATA_DIR") or BASE_DIR
+OUTPUT_DIR = os.path.join(DATA_DIR, "Pinterest_Images")
+PROFILE_DIR = os.path.join(DATA_DIR, "browser_profile")
 
 MIN_WIDTH = 600
 MIN_HEIGHT = 400
@@ -70,12 +71,27 @@ def is_logged_in(context):
 
 
 def open_browser(p, headless):
-    context = p.chromium.launch_persistent_context(
-        PROFILE_DIR,
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+    launch_kwargs = dict(
         headless=headless,
         user_agent=USER_AGENT,
         viewport={"width": 1400, "height": 1000},
     )
+    try:
+        context = p.chromium.launch_persistent_context(PROFILE_DIR, **launch_kwargs)
+    except Exception:
+        # Fallback to system Edge or Chrome if bundled Playwright Chromium is unavailable
+        context = None
+        for channel in ("msedge", "chrome"):
+            try:
+                context = p.chromium.launch_persistent_context(
+                    PROFILE_DIR, channel=channel, **launch_kwargs
+                )
+                break
+            except Exception:
+                continue
+        if context is None:
+            raise
     page = context.pages[0] if context.pages else context.new_page()
     return context, page
 
@@ -200,13 +216,31 @@ def logout():
 
 
 def get_image_candidates(page):
-    """Return [(image_id, [urls largest first])] for pins on the page."""
+    """Return [(image_id, [urls largest first])] for pins on the page, in search order."""
 
-    image_data = page.locator("img").evaluate_all("""
-        elements => elements.map(img => ({
-            src: img.currentSrc || img.src,
-            srcset: img.srcset
-        }))
+    image_data = page.evaluate("""
+        () => {
+            let elements = Array.from(document.querySelectorAll('[data-test-id="pin"] img'));
+            if (!elements.length) {
+                elements = Array.from(document.querySelectorAll('img'));
+            }
+            const items = elements
+                .map(img => {
+                    const r = img.getBoundingClientRect();
+                    return {
+                        src: img.currentSrc || img.src,
+                        srcset: img.srcset,
+                        top: Math.round(r.top + window.scrollY),
+                        left: Math.round(r.left + window.scrollX),
+                        width: r.width,
+                        height: r.height,
+                    };
+                })
+                .filter(item => item.width >= 100 && item.height >= 100);
+
+            items.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+            return items;
+        }
     """)
 
     groups = {}
@@ -485,7 +519,7 @@ class ScrapeJob:
                 page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                 page.wait_for_timeout(4000)
             else:
-                page.mouse.wheel(0, 1200)
+                page.mouse.wheel(0, 700)
                 page.wait_for_timeout(2500)
 
         self.message = f"Done - saved {len(self.saved)} new images."

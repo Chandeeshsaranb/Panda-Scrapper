@@ -2,3 +2,8 @@ images/
 Pinterest_Images/
 browser_profile/
 __pycache__/
+node_modules/
+dist-python/
+build-python/
+dist-playwright/
+dist-electron/

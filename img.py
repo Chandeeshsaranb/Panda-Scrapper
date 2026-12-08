@@ -562,13 +562,31 @@ def download_image(image_url):
 
 def get_image_candidates(page):
 
-    image_data = page.locator("img").evaluate_all("""
-        elements => elements.map(img => ({
-            src: img.currentSrc || img.src,
-            srcset: img.srcset,
-            width: img.naturalWidth,
-            height: img.naturalHeight
-        }))
+    image_data = page.evaluate("""
+        () => {
+            let elements = Array.from(document.querySelectorAll('[data-test-id="pin"] img'));
+            if (!elements.length) {
+                elements = Array.from(document.querySelectorAll('img'));
+            }
+            const items = elements
+                .map(img => {
+                    const r = img.getBoundingClientRect();
+                    return {
+                        src: img.currentSrc || img.src,
+                        srcset: img.srcset,
+                        top: Math.round(r.top + window.scrollY),
+                        left: Math.round(r.left + window.scrollX),
+                        width: r.width,
+                        height: r.height,
+                        renderedWidth: r.width,
+                        renderedHeight: r.height,
+                    };
+                })
+                .filter(item => item.renderedWidth >= 100 && item.renderedHeight >= 100);
+
+            items.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+            return items;
+        }
     """)
 
     # image_id -> list of (score, url) for every size of that image
@@ -844,7 +862,7 @@ try:
                 )
                 page.wait_for_timeout(4000)
             else:
-                page.mouse.wheel(0, 1200)
+                page.mouse.wheel(0, 700)
                 page.wait_for_timeout(2500)
 
         # ==================================

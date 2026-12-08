@@ -1,0 +1,52 @@
+{
+  "name": "panda-image-scrapper",
+  "version": "1.0.0",
+  "description": "Panda Image Scrapper desktop app with embedded Python backend",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:bundled": "set USE_BUNDLED_PYTHON=1&& electron .",
+    "build:python": "powershell -ExecutionPolicy Bypass -File scripts/build-python.ps1",
+    "dist": "npm run build:python && electron-builder --win",
+    "dist:dir": "npm run build:python && electron-builder --win dir"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.panda.imagescrapper",
+    "productName": "Panda Image Scrapper",
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "dist-python/panda-backend",
+        "to": "backend"
+      },
+      {
+        "from": "dist-playwright",
+        "to": "ms-playwright"
+      },
+      {
+        "from": "static/favicon.png",
+        "to": "icon.png"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}

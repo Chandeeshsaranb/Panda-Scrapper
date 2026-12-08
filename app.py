@@ -8,6 +8,7 @@ Open:  http://127.0.0.1:5000
 import io
 import os
 import shutil
+import sys
 import threading
 import uuid
 import zipfile
@@ -20,7 +21,16 @@ from flask import (
 import scraper
 
 
-app = Flask(__name__)
+if getattr(sys, "frozen", False):
+    _RESOURCE_DIR = sys._MEIPASS
+else:
+    _RESOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+app = Flask(
+    __name__,
+    template_folder=os.path.join(_RESOURCE_DIR, "templates"),
+    static_folder=os.path.join(_RESOURCE_DIR, "static"),
+)
 
 jobs = {}                 # job_id -> ScrapeJob
 login_state = {"logged_in": None, "logging_in": False}
@@ -39,6 +49,11 @@ def folder_path(folder_name):
 # ==========================================
 # PAGES
 # ==========================================
+
+@app.get("/api/health")
+def health():
+    return jsonify(ok=True)
+
 
 @app.route("/")
 def index():
@@ -254,7 +269,7 @@ def download_zip(folder_name):
 
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PANDA_PORT") or 5000)
     threading.Thread(target=initial_login_check, daemon=True).start()
-    print("\nPanda Image Scrapper is running.")
-    print("Open http://127.0.0.1:5000 in your browser\n")
-    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+    print(f"\nPanda Image Scrapper is running on http://127.0.0.1:{port}\n", flush=True)
+    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
