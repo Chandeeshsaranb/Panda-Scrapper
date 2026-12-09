@@ -95,9 +95,13 @@ def start_search():
     jobs[job_id] = job
 
     def run():
+        active = {j.folder_name for j in jobs.values() if j.status in ("queued", "running")}
+        scraper.cleanup_old_images(active_folders=active)
         job.run()
         if job.logged_in is not None:
             login_state["logged_in"] = job.logged_in
+        active = {j.folder_name for j in jobs.values() if j.status in ("queued", "running")}
+        scraper.cleanup_old_images(active_folders=active)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -204,6 +208,7 @@ def logout():
 
 def initial_login_check():
     try:
+        scraper.cleanup_old_images()
         logged_in = scraper.check_login()
         if not logged_in:
             email, password = scraper.get_env_credentials()

@@ -15,7 +15,9 @@ Same behaviour as img.py:
 import hashlib
 import os
 import re
+import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from urllib.parse import quote, urlparse
@@ -701,6 +703,68 @@ class ScrapeJob:
 # ==========================================
 # LIBRARY (already downloaded images)
 # ==========================================
+
+def _folder_size_bytes(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def cleanup_old_images(active_folders=None):
+    """
+    Delete expired or over-quota folders in OUTPUT_DIR based on
+    PANDA_IMAGE_TTL_HOURS and PANDA_MAX_STORAGE_MB.
+    """
+    if not os.path.isdir(OUTPUT_DIR):
+        return
+
+    try:
+        ttl_hours = float(os.environ.get("PANDA_IMAGE_TTL_HOURS") or 0)
+    except ValueError:
+        ttl_hours = 0
+    try:
+        max_mb = float(os.environ.get("PANDA_MAX_STORAGE_MB") or 0)
+    except ValueError:
+        max_mb = 0
+
+    if ttl_hours <= 0 and max_mb <= 0:
+        return
+
+    active = set(active_folders or ())
+    now = time.time()
+    folders = []
+
+    for name in os.listdir(OUTPUT_DIR):
+        path = os.path.join(OUTPUT_DIR, name)
+        if not os.path.isdir(path) or name in active:
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+
+        if ttl_hours > 0 and (now - mtime) > ttl_hours * 3600:
+            shutil.rmtree(path, ignore_errors=True)
+            continue
+
+        folders.append((mtime, path, _folder_size_bytes(path)))
+
+    if max_mb > 0:
+        max_bytes = max_mb * 1024 * 1024
+        total_bytes = sum(size for _, _, size in folders)
+        # Oldest first
+        folders.sort(key=lambda item: item[0])
+        for _mtime, path, size in folders:
+            if total_bytes <= max_bytes:
+                break
+            shutil.rmtree(path, ignore_errors=True)
+            total_bytes -= size
+
 
 def list_keywords():
     """[{name, count}] for every keyword folder, newest first."""
