@@ -12,14 +12,16 @@ Same behaviour as img.py:
   * rejects images with logos / watermarks (overlaid text)
 """
 
+import hashlib
 import os
 import re
-import hashlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from urllib.parse import quote, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
@@ -395,6 +397,9 @@ class ScrapeJob:
         self.stop_event = threading.Event()
 
         self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.session.headers.update({
             "User-Agent": USER_AGENT,
             "Referer": "https://www.pinterest.com/",
@@ -428,62 +433,74 @@ class ScrapeJob:
             if match:
                 self.file_number = max(self.file_number, int(match.group(1)))
 
-    def remember_image_id(self, image_id):
-        self.seen_image_ids.add(image_id)
+    def remember_image_ids(self, image_ids):
+        if not image_ids:
+            return
+        self.seen_image_ids.update(image_ids)
         with open(self.history_file, "a", encoding="utf-8") as file:
-            file.write(image_id + "\n")
+            file.writelines(image_id + "\n" for image_id in image_ids)
 
     # ---------- download ----------
 
-    def download_image(self, image_url):
-        try:
-            response = self.session.get(image_url, timeout=30)
-            response.raise_for_status()
-        except requests.RequestException:
-            return False
+    def _fetch_and_prepare(self, urls):
+        """Download, validate, filter, and upscale one pin's best available URL."""
+        for image_url in urls:
+            if self.stop_event.is_set():
+                return "failed", None, None, None
+            try:
+                response = self.session.get(image_url, timeout=12)
+                response.raise_for_status()
+            except requests.RequestException:
+                continue
 
-        if not response.headers.get("Content-Type", "").lower().startswith("image/"):
-            return False
+            if not response.headers.get("Content-Type", "").lower().startswith("image/"):
+                continue
 
-        image_bytes = response.content
+            image_bytes = response.content
 
-        try:
-            image = Image.open(BytesIO(image_bytes))
-            image.load()
-        except Exception:
-            return False
+            try:
+                image = Image.open(BytesIO(image_bytes))
+                image.load()
+            except Exception:
+                continue
 
-        image_hash = hashlib.sha256(image_bytes).hexdigest()
+            image_hash = hashlib.sha256(image_bytes).hexdigest()
+            if image_hash in self.downloaded_hashes:
+                return "failed", None, None, None
+
+            extension = (image.format or "").lower()
+            if extension == "jpeg":
+                extension = "jpg"
+            if extension not in IMAGE_EXTENSIONS:
+                continue
+
+            if image_filters.has_logo_or_watermark(image):
+                return "rejected", None, None, None
+
+            width, height = image.size
+
+            # Upscale small images to at least MIN_WIDTH x MIN_HEIGHT
+            if width < MIN_WIDTH or height < MIN_HEIGHT:
+                scale = max(MIN_WIDTH / width, MIN_HEIGHT / height)
+                new_size = (round(width * scale), round(height * scale))
+                resized = image.resize(new_size, Image.LANCZOS)
+
+                buffer = BytesIO()
+                if resized.mode in ("RGBA", "LA", "P"):
+                    resized.save(buffer, format="PNG")
+                    extension = "png"
+                else:
+                    resized.convert("RGB").save(buffer, format="JPEG", quality=95)
+                    extension = "jpg"
+                image_bytes = buffer.getvalue()
+
+            return "ok", image_bytes, extension, image_hash
+
+        return "failed", None, None, None
+
+    def _save_prepared(self, image_bytes, extension, image_hash):
         if image_hash in self.downloaded_hashes:
             return False
-
-        extension = (image.format or "").lower()
-        if extension == "jpeg":
-            extension = "jpg"
-        if extension not in IMAGE_EXTENSIONS:
-            return False
-
-        if image_filters.has_logo_or_watermark(image):
-            self.rejected += 1
-            self.message = self._progress()
-            return None     # a real image, just not usable - skip the pin
-
-        width, height = image.size
-
-        # Upscale small images to at least MIN_WIDTH x MIN_HEIGHT
-        if width < MIN_WIDTH or height < MIN_HEIGHT:
-            scale = max(MIN_WIDTH / width, MIN_HEIGHT / height)
-            new_size = (round(width * scale), round(height * scale))
-            resized = image.resize(new_size, Image.LANCZOS)
-
-            buffer = BytesIO()
-            if resized.mode in ("RGBA", "LA", "P"):
-                resized.save(buffer, format="PNG")
-                extension = "png"
-            else:
-                resized.convert("RGB").save(buffer, format="JPEG", quality=95)
-                extension = "jpg"
-            image_bytes = buffer.getvalue()
 
         self.file_number += 1
         filename = f"image_{self.file_number}.{extension}"
@@ -537,13 +554,25 @@ class ScrapeJob:
 
         self.message = "Opening search..."
 
+        # Skip heavy media/font requests to speed up page loads and reduce RAM
+        page.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("media", "font")
+            else route.continue_(),
+        )
+
         page.goto(
             "https://www.pinterest.com/search/pins/?q="
             + quote(image_filters.jewelry_query(self.keyword)),
             wait_until="domcontentloaded",
             timeout=60000,
         )
-        page.wait_for_timeout(5000)
+        try:
+            page.wait_for_selector('[data-test-id="pin"] img', timeout=10000)
+            page.wait_for_timeout(400)
+        except Exception:
+            page.wait_for_timeout(2000)
 
         self.logged_in = is_logged_in(context)
 
@@ -555,70 +584,111 @@ class ScrapeJob:
         self.message = "Collecting images..."
         no_new_images = 0
 
-        while len(self.saved) < self.image_count:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            while len(self.saved) < self.image_count:
 
-            if self.stop_event.is_set():
-                self.status = "stopped"
-                self.message = f"Stopped - saved {len(self.saved)} images."
-                return
+                if self.stop_event.is_set():
+                    self.status = "stopped"
+                    self.message = f"Stopped - saved {len(self.saved)} images."
+                    return
 
-            new_images = 0
-            rejected_before = self.rejected
+                new_images = 0
+                rejected_before = self.rejected
 
-            for image_id, urls, description in get_image_candidates(page):
+                pending = []
+                skipped_ids = []
+                for image_id, urls, description in get_image_candidates(page):
+                    if image_id in self.seen_image_ids:
+                        continue
+                    if not image_filters.looks_like_jewelry(description):
+                        self.rejected += 1
+                        self.message = self._progress()
+                        skipped_ids.append(image_id)
+                        continue
+                    pending.append((image_id, urls))
 
-                if len(self.saved) >= self.image_count or self.stop_event.is_set():
+                if skipped_ids:
+                    self.remember_image_ids(skipped_ids)
+
+                # Process in slices large enough to cover remaining need without over-fetching
+                idx = 0
+                while idx < len(pending) and len(self.saved) < self.image_count:
+                    if self.stop_event.is_set():
+                        break
+                    remaining = self.image_count - len(self.saved)
+                    chunk_size = max(6, min(len(pending) - idx, remaining + 4))
+                    chunk = pending[idx : idx + chunk_size]
+                    idx += chunk_size
+
+                    futures = [
+                        (image_id, pool.submit(self._fetch_and_prepare, urls))
+                        for image_id, urls in chunk
+                    ]
+
+                    processed_ids = []
+                    for image_id, future in futures:
+                        processed_ids.append(image_id)
+                        if len(self.saved) >= self.image_count or self.stop_event.is_set():
+                            continue
+                        status, image_bytes, extension, image_hash = future.result()
+                        if status == "ok":
+                            if self._save_prepared(image_bytes, extension, image_hash):
+                                new_images += 1
+                        elif status == "rejected":
+                            self.rejected += 1
+                            self.message = self._progress()
+
+                    self.remember_image_ids(processed_ids)
+
+                if len(self.saved) >= self.image_count:
                     break
 
-                if image_id in self.seen_image_ids:
-                    continue
+                # Skipped pins still mean new results are loading
+                found_any = new_images or self.rejected > rejected_before
+                no_new_images = 0 if found_any else no_new_images + 1
 
-                if not image_filters.looks_like_jewelry(description):
-                    self.rejected += 1
-                    self.message = self._progress()
-                    self.remember_image_id(image_id)
-                    continue
+                if no_new_images >= 15:
+                    if self.logged_in:
+                        self.message = (
+                            f"No more results found - saved "
+                            f"{len(self.saved)} of {self.image_count}."
+                        )
+                    else:
+                        self.message = (
+                            f"Results stopped at {len(self.saved)} images because "
+                            f"your account is not connected. Click 'Connect account' "
+                            f"and search again to get more."
+                        )
+                    self.status = "done"
+                    return
 
-                for image_url in urls:
-                    result = self.download_image(image_url)
-                    if result:
-                        new_images += 1
-                    if result is not False:
-                        break   # saved, or rejected (other sizes are the same picture)
-
-                self.remember_image_id(image_id)
-
-            if len(self.saved) >= self.image_count:
-                break
-
-            # Skipped pins still mean new results are loading
-            found_any = new_images or self.rejected > rejected_before
-            no_new_images = 0 if found_any else no_new_images + 1
-
-            if no_new_images >= 15:
-                if self.logged_in:
-                    self.message = (
-                        f"No more results found - saved "
-                        f"{len(self.saved)} of {self.image_count}."
+                before_srcs = set(
+                    page.evaluate(
+                        "() => Array.from(document.querySelectorAll('[data-test-id=\"pin\"] img')).map(i => i.currentSrc || i.src)"
                     )
+                )
+
+                page.mouse.move(700, 500)
+
+                if no_new_images >= 3:
+                    page.mouse.wheel(0, 4000)
+                    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    max_wait_ms = 3500
                 else:
-                    self.message = (
-                        f"Results stopped at {len(self.saved)} images because "
-                        f"your account is not connected. Click 'Connect account' "
-                        f"and search again to get more."
+                    page.mouse.wheel(0, 700)
+                    max_wait_ms = 2000
+
+                # Wait only until new pins appear in the DOM
+                waited = 0
+                while waited < max_wait_ms:
+                    page.wait_for_timeout(250)
+                    waited += 250
+                    now_srcs = page.evaluate(
+                        "() => Array.from(document.querySelectorAll('[data-test-id=\"pin\"] img')).map(i => i.currentSrc || i.src)"
                     )
-                self.status = "done"
-                return
-
-            page.mouse.move(700, 500)
-
-            if no_new_images >= 3:
-                page.mouse.wheel(0, 4000)
-                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                page.wait_for_timeout(4000)
-            else:
-                page.mouse.wheel(0, 700)
-                page.wait_for_timeout(2500)
+                    if any(s and s not in before_srcs for s in now_srcs):
+                        page.wait_for_timeout(200)
+                        break
 
         self.message = f"Done - saved {len(self.saved)} new images."
         if self.rejected:

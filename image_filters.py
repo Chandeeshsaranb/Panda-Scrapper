@@ -14,6 +14,7 @@ OpenCV-only detector that looks for lines of character-shaped marks.
 """
 
 import re
+import threading
 
 import cv2
 import numpy as np
@@ -81,6 +82,7 @@ try:
 except Exception:
     _ocr = None
 
+_ocr_lock = threading.Lock()
 TEXT_DETECTOR = "rapidocr" if _ocr else "opencv"
 
 # A run of this many letter-like marks in a row counts as text
@@ -108,7 +110,8 @@ def _has_text_rapidocr(image):
         rgb = cv2.resize(rgb, (round(w * scale), round(h * scale)),
                          interpolation=cv2.INTER_AREA)
 
-    result, _ = _ocr(rgb[:, :, ::-1])     # RapidOCR expects BGR
+    with _ocr_lock:
+        result, _ = _ocr(rgb[:, :, ::-1])     # RapidOCR expects BGR
     for _box, text, score in result or []:
         cleaned = re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
         if float(score) >= 0.6 and len(cleaned) >= 3:
