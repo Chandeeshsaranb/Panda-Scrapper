@@ -90,9 +90,6 @@ def start_search():
     if any(j.status in ("queued", "running") for j in jobs.values()):
         return jsonify(error="A search is already running. Wait or stop it first."), 409
 
-    if login_state["logging_in"]:
-        return jsonify(error="Finish logging in first."), 409
-
     job = scraper.ScrapeJob(keyword, count)
     job_id = uuid.uuid4().hex[:8]
     jobs[job_id] = job

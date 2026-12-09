@@ -169,6 +169,62 @@ def login_interactive(timeout_seconds=300):
                 context.close()
 
 
+def _login_in_context(context, page, email, password, timeout_seconds=40):
+    """Fill Pinterest's login form in an existing browser context/page."""
+    if is_logged_in(context):
+        return True, "Already connected."
+
+    page.goto(
+        "https://www.pinterest.com/login/",
+        wait_until="domcontentloaded",
+        timeout=60000,
+    )
+
+    page.wait_for_selector("#email", timeout=20000)
+
+    # Visible plain text on the login page (titles, hints...).
+    # After submitting, any NEW text that appears is the error.
+    form_texts_js = """() => [...document.body.querySelectorAll('*')]
+        .filter(el => !['STYLE', 'SCRIPT', 'NOSCRIPT'].includes(el.tagName)
+            && !el.closest('a, button')
+            && el.offsetParent !== null
+            && el.childNodes.length === 1
+            && el.firstChild.nodeType === Node.TEXT_NODE)
+        .map(el => el.innerText.trim())
+        .filter(t => t.length > 10)"""
+
+    texts_before = set(page.evaluate(form_texts_js))
+
+    page.fill("#email", email)
+    page.fill("#password", password)
+    page.click("button[type=submit]")
+
+    for _ in range(timeout_seconds):
+        page.wait_for_timeout(1000)
+
+        if is_logged_in(context):
+            page.wait_for_timeout(2000)
+            return True, "Account connected."
+
+        # Login page now showing an error under the fields?
+        try:
+            new_texts = [
+                t for t in page.evaluate(form_texts_js)
+                if t not in texts_before
+            ]
+        except Exception:
+            new_texts = []   # page navigating
+
+        if new_texts:
+            return False, new_texts[0]
+
+    return False, (
+        "Couldn't sign in. Check your email and password. If your "
+        "account uses 2-step verification or asks you to confirm it's "
+        "you, use 'Sign in with a browser window' instead."
+    )
+
+
 def login_with_credentials(email, password, timeout_seconds=40):
     """
     Log in by filling the site's login form in a hidden browser.
@@ -181,62 +237,11 @@ def login_with_credentials(email, password, timeout_seconds=40):
         with sync_playwright() as p:
             context, page = open_browser(p, headless=HEADLESS)
             try:
-                if is_logged_in(context):
-                    return True, "Already connected."
-
-                page.goto(
-                    "https://www.pinterest.com/login/",
-                    wait_until="domcontentloaded",
-                    timeout=60000,
+                return _login_in_context(
+                    context, page, email, password, timeout_seconds=timeout_seconds
                 )
-
-                page.wait_for_selector("#email", timeout=20000)
-
-                # Visible plain text on the login page (titles, hints...).
-                # After submitting, any NEW text that appears is the error.
-                form_texts_js = """() => [...document.body.querySelectorAll('*')]
-                    .filter(el => !['STYLE', 'SCRIPT', 'NOSCRIPT'].includes(el.tagName)
-                        && !el.closest('a, button')
-                        && el.offsetParent !== null
-                        && el.childNodes.length === 1
-                        && el.firstChild.nodeType === Node.TEXT_NODE)
-                    .map(el => el.innerText.trim())
-                    .filter(t => t.length > 10)"""
-
-                texts_before = set(page.evaluate(form_texts_js))
-
-                page.fill("#email", email)
-                page.fill("#password", password)
-                page.click("button[type=submit]")
-
-                for _ in range(timeout_seconds):
-                    page.wait_for_timeout(1000)
-
-                    if is_logged_in(context):
-                        page.wait_for_timeout(2000)
-                        return True, "Account connected."
-
-                    # Login page now showing an error under the fields?
-                    try:
-                        new_texts = [
-                            t for t in page.evaluate(form_texts_js)
-                            if t not in texts_before
-                        ]
-                    except Exception:
-                        new_texts = []   # page navigating
-
-                    if new_texts:
-                        return False, new_texts[0]
-
-                return False, (
-                    "Couldn't sign in. Check your email and password. If your "
-                    "account uses 2-step verification or asks you to confirm it's "
-                    "you, use 'Sign in with a browser window' instead."
-                )
-
             except Exception as error:
                 return False, f"Sign-in failed: {error}"
-
             finally:
                 context.close()
 
@@ -521,6 +526,15 @@ class ScrapeJob:
             self.message = f"Error: {error}"
 
     def _collect(self, context, page):
+        if not is_logged_in(context):
+            email, password = get_env_credentials()
+            if email and password:
+                self.message = "Connecting to Pinterest..."
+                try:
+                    _login_in_context(context, page, email, password)
+                except Exception:
+                    pass
+
         self.message = "Opening search..."
 
         page.goto(
