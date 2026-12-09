@@ -50,6 +50,14 @@ def folder_path(folder_name):
 # PAGES
 # ==========================================
 
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = os.environ.get("PANDA_CORS_ORIGIN", "*")
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
+
+
 @app.get("/api/health")
 def health():
     return jsonify(ok=True)
@@ -154,12 +162,17 @@ def search_running():
 
 @app.post("/api/login/credentials")
 def login_credentials():
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip()
     password = data.get("password") or ""
 
     if not email or not password:
-        return jsonify(error="Enter your email and password."), 400
+        env_email, env_password = scraper.get_env_credentials()
+        email = email or env_email or ""
+        password = password or env_password or ""
+
+    if not email or not password:
+        return jsonify(error="Enter your email and password (or set them in .env)."), 400
 
     if search_running():
         return jsonify(error="Wait for the current search to finish."), 409
@@ -194,7 +207,17 @@ def logout():
 
 def initial_login_check():
     try:
-        login_state["logged_in"] = scraper.check_login()
+        logged_in = scraper.check_login()
+        if not logged_in:
+            email, password = scraper.get_env_credentials()
+            if email and password:
+                login_state["logging_in"] = True
+                try:
+                    ok, _ = scraper.login_with_credentials(email, password)
+                    logged_in = ok
+                finally:
+                    login_state["logging_in"] = False
+        login_state["logged_in"] = logged_in
     except Exception:
         login_state["logged_in"] = None
 
@@ -269,7 +292,8 @@ def download_zip(folder_name):
 
 
 if __name__ == "__main__":
+    host = os.environ.get("PANDA_HOST") or "127.0.0.1"
     port = int(os.environ.get("PANDA_PORT") or 5000)
     threading.Thread(target=initial_login_check, daemon=True).start()
-    print(f"\nPanda Image Scrapper is running on http://127.0.0.1:{port}\n", flush=True)
-    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+    print(f"\nPanda Image Scrapper is running on http://{host}:{port}\n", flush=True)
+    app.run(host=host, port=port, debug=False, threaded=True)

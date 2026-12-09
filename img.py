@@ -284,12 +284,14 @@ from urllib.parse import quote, urlparse
 from playwright.sync_api import sync_playwright
 from PIL import Image
 
+import image_filters
+
 
 # ==========================================
 # 1. USER INPUT
 # ==========================================
 
-keyword = input("Enter search keyword: ").strip()
+keyword = input("Enter jewelry search keyword: ").strip()
 
 if not keyword:
     print("Keyword cannot be empty.")
@@ -335,6 +337,7 @@ print("\n================================")
 print("PANDA IMAGE SCRAPPER")
 print("================================")
 print("Keyword:", keyword)
+print("Searching for:", image_filters.jewelry_query(keyword))
 print("Target images:", image_count)
 print("Minimum width:", MIN_WIDTH)
 print("Minimum height:", MIN_HEIGHT)
@@ -359,6 +362,7 @@ session.headers.update({
 downloaded_hashes = set()
 seen_image_ids = set()
 downloaded_count = 0
+rejected_count = 0
 
 # File that remembers which Pinterest images were already handled,
 # so re-running the script for the same keyword skips them
@@ -431,7 +435,7 @@ if seen_image_ids or downloaded_hashes:
 
 def download_image(image_url):
 
-    global downloaded_count
+    global downloaded_count, rejected_count
 
     try:
 
@@ -459,6 +463,12 @@ def download_image(image_url):
             return False
 
         width, height = image.size
+
+        # Skip images with logos / watermarks (overlaid text)
+        if image_filters.has_logo_or_watermark(image):
+            rejected_count += 1
+            print("Skipped: logo/watermark found")
+            return None
 
         # Avoid duplicate image files (checked on the original download)
         image_hash = hashlib.sha256(
@@ -574,6 +584,7 @@ def get_image_candidates(page):
                     return {
                         src: img.currentSrc || img.src,
                         srcset: img.srcset,
+                        alt: img.alt || "",
                         top: Math.round(r.top + window.scrollY),
                         left: Math.round(r.left + window.scrollX),
                         width: r.width,
@@ -591,6 +602,7 @@ def get_image_candidates(page):
 
     # image_id -> list of (score, url) for every size of that image
     groups = {}
+    descriptions = {}
 
     for item in image_data:
 
@@ -660,6 +672,9 @@ def get_image_candidates(page):
                 (score, image_url)
             )
 
+            if item.get("alt"):
+                descriptions[image_id] = item["alt"]
+
     # One entry per unique image: (image_id, [urls, largest first])
     result = []
 
@@ -683,7 +698,9 @@ def get_image_candidates(page):
             if image_url not in urls:
                 urls.append(image_url)
 
-        result.append((image_id, urls))
+        result.append(
+            (image_id, urls, descriptions.get(image_id, ""))
+        )
 
     return result
 
@@ -739,7 +756,7 @@ try:
 
         search_url = (
             "https://www.pinterest.com/search/pins/?q="
-            + quote(keyword)
+            + quote(image_filters.jewelry_query(keyword))
         )
 
         print("\nOpening search...")
@@ -800,8 +817,9 @@ try:
             candidates = get_image_candidates(page)
 
             new_images = 0
+            rejected_before = rejected_count
 
-            for image_id, urls in candidates:
+            for image_id, urls, description in candidates:
 
                 if downloaded_count - start_count >= image_count:
                     break
@@ -810,10 +828,19 @@ try:
                 if image_id in seen_image_ids:
                     continue
 
+                # Skip pins whose description is not about jewelry
+                if not image_filters.looks_like_jewelry(description):
+                    rejected_count += 1
+                    remember_image_id(image_id)
+                    continue
+
                 # Try the largest size first, stop at the first success
+                # (or rejection - other sizes are the same picture)
                 for image_url in urls:
-                    if download_image(image_url):
+                    result = download_image(image_url)
+                    if result:
                         new_images += 1
+                    if result is not False:
                         break
 
                 # Remember it either way so it is never retried
@@ -822,7 +849,8 @@ try:
             if downloaded_count - start_count >= image_count:
                 break
 
-            if new_images == 0:
+            # Skipped pins still mean new results are loading
+            if new_images == 0 and rejected_count == rejected_before:
                 no_new_images += 1
 
             else:
@@ -876,6 +904,7 @@ try:
         print("Keyword:", keyword)
         print("Requested:", image_count)
         print("Downloaded:", downloaded_count - start_count)
+        print("Skipped (not jewelry / logo / watermark):", rejected_count)
 
         print("Folder:", folder)
 

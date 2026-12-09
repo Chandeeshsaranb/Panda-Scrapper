@@ -7,6 +7,9 @@ Same behaviour as img.py:
   * tries the full-size /originals/ file first
   * upscales images smaller than MIN_WIDTH x MIN_HEIGHT
   * uses a saved browser profile so the Pinterest login persists
+  * jewelry only: every keyword is searched as jewelry ("flower" ->
+    "flower jewelry") and non-jewelry pins are skipped
+  * rejects images with logos / watermarks (overlaid text)
 """
 
 import os
@@ -20,8 +23,42 @@ import requests
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
+import image_filters
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_env_file():
+    """Load key=value pairs from .env without overriding existing environment variables."""
+    candidates = [
+        os.path.join(os.environ.get("PANDA_DATA_DIR") or BASE_DIR, ".env"),
+        os.path.join(BASE_DIR, ".env"),
+    ]
+    seen = set()
+    for env_path in candidates:
+        real = os.path.realpath(env_path)
+        if real in seen or not os.path.isfile(real):
+            continue
+        seen.add(real)
+        with open(real, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                    value = value[1:-1]
+                if key:
+                    os.environ.setdefault(key, value)
+
+
+_load_env_file()
+
 DATA_DIR = os.environ.get("PANDA_DATA_DIR") or BASE_DIR
 OUTPUT_DIR = os.path.join(DATA_DIR, "Pinterest_Images")
 PROFILE_DIR = os.path.join(DATA_DIR, "browser_profile")
@@ -204,6 +241,25 @@ def login_with_credentials(email, password, timeout_seconds=40):
                 context.close()
 
 
+def get_env_credentials():
+    """Return (email, password) from environment / .env if both are configured."""
+    email = (os.environ.get("PINTEREST_EMAIL") or "").strip()
+    password = os.environ.get("PINTEREST_PASSWORD") or ""
+    if email and password:
+        return email, password
+    return None, None
+
+
+def login_from_env():
+    """Log in using PINTEREST_EMAIL / PINTEREST_PASSWORD from .env if not already logged in."""
+    if check_login():
+        return True, "Already connected."
+    email, password = get_env_credentials()
+    if not email or not password:
+        return False, "PINTEREST_EMAIL or PINTEREST_PASSWORD not set in .env."
+    return login_with_credentials(email, password)
+
+
 def logout():
     """Forget the saved session (clears the browser profile's cookies)."""
     with browser_lock:
@@ -216,7 +272,7 @@ def logout():
 
 
 def get_image_candidates(page):
-    """Return [(image_id, [urls largest first])] for pins on the page, in search order."""
+    """Return [(image_id, [urls largest first], description)] for pins on the page, in search order."""
 
     image_data = page.evaluate("""
         () => {
@@ -230,6 +286,7 @@ def get_image_candidates(page):
                     return {
                         src: img.currentSrc || img.src,
                         srcset: img.srcset,
+                        alt: img.alt || "",
                         top: Math.round(r.top + window.scrollY),
                         left: Math.round(r.left + window.scrollX),
                         width: r.width,
@@ -244,6 +301,7 @@ def get_image_candidates(page):
     """)
 
     groups = {}
+    descriptions = {}
 
     for item in image_data:
 
@@ -282,6 +340,8 @@ def get_image_candidates(page):
             image_id = get_image_id(image_url)
             if image_id:
                 groups.setdefault(image_id, []).append((score, image_url))
+                if item.get("alt"):
+                    descriptions[image_id] = item["alt"]
 
     result = []
 
@@ -301,7 +361,7 @@ def get_image_candidates(page):
             if image_url not in urls:
                 urls.append(image_url)
 
-        result.append((image_id, urls))
+        result.append((image_id, urls, descriptions.get(image_id, "")))
 
     return result
 
@@ -325,6 +385,7 @@ class ScrapeJob:
         self.status = "queued"      # queued | running | done | stopped | error
         self.message = "Waiting to start..."
         self.saved = []             # filenames saved by this job
+        self.rejected = 0           # images skipped: not jewelry / watermarked
         self.logged_in = None
         self.stop_event = threading.Event()
 
@@ -397,6 +458,11 @@ class ScrapeJob:
         if extension not in IMAGE_EXTENSIONS:
             return False
 
+        if image_filters.has_logo_or_watermark(image):
+            self.rejected += 1
+            self.message = self._progress()
+            return None     # a real image, just not usable - skip the pin
+
         width, height = image.size
 
         # Upscale small images to at least MIN_WIDTH x MIN_HEIGHT
@@ -422,8 +488,14 @@ class ScrapeJob:
 
         self.downloaded_hashes.add(image_hash)
         self.saved.append(filename)
-        self.message = f"Saved {len(self.saved)} of {self.image_count}"
+        self.message = self._progress()
         return True
+
+    def _progress(self):
+        text = f"Saved {len(self.saved)} of {self.image_count}"
+        if self.rejected:
+            text += f" ({self.rejected} skipped: not jewelry or has logo/watermark)"
+        return text
 
     # ---------- main ----------
 
@@ -452,7 +524,8 @@ class ScrapeJob:
         self.message = "Opening search..."
 
         page.goto(
-            "https://www.pinterest.com/search/pins/?q=" + quote(self.keyword),
+            "https://www.pinterest.com/search/pins/?q="
+            + quote(image_filters.jewelry_query(self.keyword)),
             wait_until="domcontentloaded",
             timeout=60000,
         )
@@ -476,8 +549,9 @@ class ScrapeJob:
                 return
 
             new_images = 0
+            rejected_before = self.rejected
 
-            for image_id, urls in get_image_candidates(page):
+            for image_id, urls, description in get_image_candidates(page):
 
                 if len(self.saved) >= self.image_count or self.stop_event.is_set():
                     break
@@ -485,17 +559,27 @@ class ScrapeJob:
                 if image_id in self.seen_image_ids:
                     continue
 
+                if not image_filters.looks_like_jewelry(description):
+                    self.rejected += 1
+                    self.message = self._progress()
+                    self.remember_image_id(image_id)
+                    continue
+
                 for image_url in urls:
-                    if self.download_image(image_url):
+                    result = self.download_image(image_url)
+                    if result:
                         new_images += 1
-                        break
+                    if result is not False:
+                        break   # saved, or rejected (other sizes are the same picture)
 
                 self.remember_image_id(image_id)
 
             if len(self.saved) >= self.image_count:
                 break
 
-            no_new_images = 0 if new_images else no_new_images + 1
+            # Skipped pins still mean new results are loading
+            found_any = new_images or self.rejected > rejected_before
+            no_new_images = 0 if found_any else no_new_images + 1
 
             if no_new_images >= 15:
                 if self.logged_in:
@@ -523,6 +607,11 @@ class ScrapeJob:
                 page.wait_for_timeout(2500)
 
         self.message = f"Done - saved {len(self.saved)} new images."
+        if self.rejected:
+            self.message += (
+                f" Skipped {self.rejected} that were not jewelry "
+                f"or had a logo/watermark."
+            )
 
 
 # ==========================================

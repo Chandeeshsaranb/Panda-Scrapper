@@ -433,7 +433,7 @@
     <div class="search-slot" id="topSlot">
     <form class="search" id="searchForm">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input name="keyword" id="keywordInput" placeholder="Search images… e.g. gold bracelet for men" autocomplete="off" required>
+      <input name="keyword" id="keywordInput" placeholder="Search jewelry… e.g. flower, peacock, temple" autocomplete="off" required>
       <kbd>/</kbd>
       <div class="count-box">
         <span>Images</span>
@@ -1081,7 +1081,7 @@ document.addEventListener("keydown", e => {
 // =========================================================
 // START
 // =========================================================
-for (const idea of ["gold bracelet for men", "minimal living room", "anime wallpaper", "street fashion"]) {
+for (const idea of ["flower", "peacock", "gold bracelet for men", "minimal"]) {
   const b = Object.assign(document.createElement("button"), { textContent: idea });
   b.onclick = () => { $("keywordInput").value = idea; $("keywordInput").focus(); };
   $("suggest").appendChild(b);

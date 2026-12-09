@@ -86,6 +86,7 @@ function startBackend(port) {
 
   const env = {
     ...process.env,
+    PANDA_HOST: "127.0.0.1",
     PANDA_PORT: String(port),
     PYTHONUNBUFFERED: "1",
   };

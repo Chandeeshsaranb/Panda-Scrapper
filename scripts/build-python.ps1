@@ -24,6 +24,8 @@ python -m PyInstaller `
   --add-data "$Root\templates;templates" `
   --add-data "$Root\static;static" `
   --hidden-import scraper `
+  --hidden-import image_filters `
+  --collect-all rapidocr_onnxruntime `
   --collect-all playwright `
   "$Root\app.py"
 
