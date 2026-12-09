@@ -110,8 +110,8 @@ def _has_text_rapidocr(image):
 
     result, _ = _ocr(rgb[:, :, ::-1])     # RapidOCR expects BGR
     for _box, text, score in result or []:
-        letters = re.sub(r"[^0-9A-Za-z@]", "", text)
-        if float(score) >= 0.6 and len(letters) >= 3:
+        cleaned = re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
+        if float(score) >= 0.6 and len(cleaned) >= 3:
             return True
     return False
 
@@ -147,6 +147,43 @@ def _character_boxes(gray):
     return kept
 
 
+def _has_corner_logo_or_text(gray, boxes):
+    """
+    Catch compact shop logos / non-English watermarks in the 4 corners
+    (e.g. Telugu/Hindi/Arabic text + icon) where characters may be wider
+    or fewer than MIN_TEXT_CHARS in a single English baseline.
+    """
+    H, W = gray.shape
+    inner = [
+        b for b in boxes
+        if b[0] >= 10 and b[1] >= 10 and b[0] + b[2] <= W - 10 and b[1] + b[3] <= H - 10
+    ]
+    corners = (
+        [b for b in inner if b[0] + b[2] < W * 0.40 and b[1] + b[3] < H * 0.28],
+        [b for b in inner if b[0] > W * 0.60 and b[1] + b[3] < H * 0.28],
+        [b for b in inner if b[0] + b[2] < W * 0.40 and b[1] > H * 0.72],
+        [b for b in inner if b[0] > W * 0.60 and b[1] > H * 0.72],
+    )
+    for group in corners:
+        if len(group) >= 7:
+            return True
+        if len(group) >= 5:
+            # Check if at least 3 character boxes sit on roughly the same row
+            row_sorted = sorted(group, key=lambda b: b[0])
+            for i in range(len(row_sorted)):
+                xi, yi, wi, hi = row_sorted[i]
+                row_count = 1
+                last_x = xi + wi
+                for j in range(i + 1, len(row_sorted)):
+                    xj, yj, wj, hj = row_sorted[j]
+                    if xj - last_x <= max(hi, hj) * 1.2 and abs(yi - yj) <= max(hi, hj) * 0.6:
+                        row_count += 1
+                        last_x = max(last_x, xj + wj)
+                if row_count >= 3:
+                    return True
+    return False
+
+
 def _has_text_opencv(image):
     """
     Look for a line of 5+ character-like marks: similar height, sitting on
@@ -154,7 +191,11 @@ def _has_text_opencv(image):
     have (repeated chain links / beads are all the same width).
     """
     gray = _to_gray(image)
-    boxes = sorted(_character_boxes(gray), key=lambda b: b[0])
+    raw_boxes = _character_boxes(gray)
+    if _has_corner_logo_or_text(gray, raw_boxes):
+        return True
+
+    boxes = sorted(raw_boxes, key=lambda b: b[0])
 
     n = len(boxes)
     if n < MIN_TEXT_CHARS:
@@ -202,10 +243,13 @@ def _has_text_opencv(image):
 
 
 def has_logo_or_watermark(image):
-    """True if the image (a PIL image) has visible overlaid text."""
+    """True if the image (a PIL image) has visible overlaid text or corner logo."""
     try:
+        if _ocr and _has_text_rapidocr(image):
+            return True
         if _ocr:
-            return _has_text_rapidocr(image)
+            gray = _to_gray(image)
+            return _has_corner_logo_or_text(gray, _character_boxes(gray))
         return _has_text_opencv(image)
     except Exception:
         return False
